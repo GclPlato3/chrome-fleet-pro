@@ -14,6 +14,8 @@ function resolveLocalMcpEntry() {
     candidates.push(path.join(appData, 'npm', 'node_modules'));
   } else {
     candidates.push(
+      path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules'),
+      path.join(os.homedir(), '.npm-global', 'lib', 'node_modules'),
       '/opt/homebrew/lib/node_modules',
       '/usr/local/lib/node_modules',
       '/usr/lib/node_modules',

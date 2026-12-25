@@ -88,13 +88,17 @@ function scanBrowserProcesses(platform = process.platform) {
   return entries;
 }
 
-function extractUnportedChromePids(procs, platform = process.platform) {
+export function extractUnportedChromePids(procs, platform = process.platform) {
   const out = [];
   for (const p of procs) {
-    const cmd = p.cmd.toLowerCase();
+    const cmd = String(p.cmd || '').toLowerCase();
     const isChrome = platform === 'win32'
-      ? p.name.toLowerCase() === 'chrome.exe'
-      : (p.cmd.includes('Google Chrome.app/Contents/MacOS/Google Chrome') || /\b(google-chrome|chromium)(-stable|-browser)?\b/.test(p.cmd));
+      ? path.basename(String(p.name || '')).toLowerCase() === 'chrome.exe'
+      : (
+          cmd.includes('google chrome.app/contents/macos/google chrome') ||
+          cmd.includes('/opt/google/chrome/chrome') ||
+          /\b(google-chrome|chromium)(-stable|-browser)?\b/.test(cmd)
+        );
     if (isChrome && !cmd.includes('--type=') && !cmd.includes('--remote-debugging-port=')) {
       out.push(p.pid);
     }
@@ -208,41 +212,109 @@ async function cmdStatus(config) {
   };
 }
 
+const GENERIC_ORPHAN_TERMS = new Set([
+  'chrome', 'chrome.exe', 'chromium', 'chromium-browser', 'google chrome', 'google-chrome',
+  'firefox', 'firefox.exe', 'msedge', 'msedge.exe', 'brave', 'brave.exe',
+  'browser', 'worker', 'profile', 'default', 'agent', 'node', 'node.exe',
+]);
+const MIN_ORPHAN_MATCH_LEN = 6;
+
+function normalizeSlash(str) {
+  return String(str || '').replace(/\\/g, '/').toLowerCase();
+}
+
+export function validateOrphanMatchPatterns(patterns) {
+  const accepted = [];
+  const rejected = [];
+  for (const raw of patterns || []) {
+    const p = String(raw || '').trim();
+    const lower = p.toLowerCase();
+    if (!p) continue;
+    if (GENERIC_ORPHAN_TERMS.has(lower)) {
+      rejected.push({ pattern: p, reason: 'too_generic_browser_term' });
+      continue;
+    }
+    if (p.length < MIN_ORPHAN_MATCH_LEN) {
+      rejected.push({ pattern: p, reason: `shorter_than_${MIN_ORPHAN_MATCH_LEN}_chars` });
+      continue;
+    }
+    accepted.push(normalizeSlash(p));
+  }
+  return { accepted, rejected };
+}
+
+function isProtectedAccountProcess(p, config) {
+  const normCmd = normalizeSlash(p.cmd);
+  for (const acc of config?.accounts || []) {
+    if (acc.profileDir) {
+      const normDir = normalizeSlash(acc.profileDir).replace(/\/+$/, '');
+      if (normDir && normCmd.includes(normDir)) return true;
+    }
+    if (Number.isInteger(acc.port) && acc.port > 0) {
+      const re = new RegExp(`(?:^|\\s|")--remote-debugging-port=${acc.port}(?:\\s|$|")`);
+      if (re.test(normCmd)) return true;
+    }
+  }
+  return false;
+}
+
 function isBrowserProcess(p, platform = process.platform) {
   const name = String(p.name || '').toLowerCase();
   const cmd = String(p.cmd || '').toLowerCase();
   if (platform === 'win32') {
     return ['chrome.exe', 'firefox.exe', 'msedge.exe', 'brave.exe'].includes(path.basename(name));
   }
-  return /google chrome\.app|chromium|google-chrome|firefox/.test(cmd);
+  return /google chrome\.app|\/opt\/google\/chrome\/chrome|chromium|google-chrome|firefox/.test(cmd);
 }
 
 /**
- * Browser processes whose command line references a configured batch lock root (or any
- * doctor.orphanMatch substring, e.g. a custom browser runtime folder).
+ * Browser processes whose command line references a configured batch lock root (or a
+ * validated doctor.orphanMatch substring). Active configured config.accounts[] profiles
+ * and generic/short patterns are always excluded to prevent killing logged-in browsers.
  */
-export function findBatchOrphanPids(procs, config, platform = process.platform) {
-  const roots = (config.doctor.batchLockDirs || []).map((d) => String(d).toLowerCase());
-  const extra = (config.doctor.orphanMatch || []).map((s) => String(s).toLowerCase());
+export function findBatchOrphanPids(procs, config, platform = process.platform, { includeProtectedMeta = false } = {}) {
+  const roots = (config.doctor.batchLockDirs || [])
+    .map((d) => normalizeSlash(d).replace(/\/+$/, ''))
+    .filter((d) => d.length >= MIN_ORPHAN_MATCH_LEN);
+  const { accepted: extra, rejected } = validateOrphanMatchPatterns(config.doctor.orphanMatch || []);
   const out = [];
+  const skippedProtected = [];
   for (const p of procs) {
+    if (!Number.isInteger(p.pid) || p.pid <= 1 || p.pid === process.pid) continue;
     if (!isBrowserProcess(p, platform)) continue;
-    const cmd = String(p.cmd || '').toLowerCase();
-    if (roots.some((r) => r && cmd.includes(r)) || extra.some((e) => e && cmd.includes(e))) {
-      out.push(p);
+    const normCmd = normalizeSlash(p.cmd);
+    const matched = roots.some((r) => normCmd.includes(r)) || extra.some((e) => normCmd.includes(e));
+    if (!matched) continue;
+    if (isProtectedAccountProcess(p, config)) {
+      skippedProtected.push(p.pid);
+      continue;
     }
+    out.push(p);
+  }
+  if (includeProtectedMeta) {
+    return { orphans: out, skippedProtectedPids: skippedProtected, rejectedPatterns: rejected };
   }
   return out;
 }
 
 async function killPid(pid, platform = process.platform) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+    throw new Error(`Refusing to terminate unsafe PID: ${pid}`);
+  }
   if (platform === 'win32') {
     execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'pipe',
       windowsHide: true,
     });
-  } else {
+    return;
+  }
+  process.kill(pid, 'SIGTERM');
+  await sleep(300);
+  try {
+    process.kill(pid, 0);
     process.kill(pid, 'SIGKILL');
+  } catch {
+    // Exited cleanly on SIGTERM.
   }
 }
 
@@ -264,7 +336,10 @@ async function cmdFindTab(config, keyword) {
 
 async function cmdHeal(config, { dryRun = false, killBatchOrphans = false } = {}) {
   let procs = scanBrowserProcesses();
-  const orphanProcs = killBatchOrphans ? findBatchOrphanPids(procs, config) : [];
+  const scanMeta = killBatchOrphans
+    ? findBatchOrphanPids(procs, config, process.platform, { includeProtectedMeta: true })
+    : { orphans: [], skippedProtectedPids: [], rejectedPatterns: validateOrphanMatchPatterns(config.doctor.orphanMatch || []).rejected };
+  const orphanProcs = scanMeta.orphans;
   const killedPids = [];
   const killErrors = [];
 
@@ -306,6 +381,8 @@ async function cmdHeal(config, { dryRun = false, killBatchOrphans = false } = {}
     dry_run: dryRun,
     kill_batch_orphans: killBatchOrphans,
     orphan_pids: orphanProcs.map((p) => p.pid),
+    skipped_protected_pids: scanMeta.skippedProtectedPids,
+    rejected_orphan_match: scanMeta.rejectedPatterns,
     killed_pids: killedPids,
     kill_errors: killErrors,
     configured_batch_lock_dirs: config.doctor.batchLockDirs,
@@ -388,7 +465,10 @@ async function main() {
   throw new Error(`Unknown command "${cmd}". Expected: status | solver [--balance] | find-tab <keyword> | check-ports [port...] | heal [--dry-run] [--kill-batch-orphans]`);
 }
 
-main().catch((err) => {
-  console.error(err?.stack || String(err));
-  process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.basename(process.argv[1]) === 'doctor.mjs';
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}
