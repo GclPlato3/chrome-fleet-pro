@@ -41,7 +41,9 @@ Use this skill for multi-account browser automation and unattended batch workflo
 6. **Batch extraction over click loops**:
    - Extract structured JSON in a single `chrome_cdp.mjs eval` call rather than repeated click/snapshot loops.
    - If the same exploration step fails 5 times without converging, switch strategy or escalate.
-7. **Stale lock cleanup (safe scope only)**:
+7. **Full automation permissions (default ON in Pro)**:
+   - `autoApplyPermissions` defaults to `true`, applying Developer Mode, extension access flags, and frictionless site/download defaults once per profile on first launch (stamped in `.chrome-fleet-perms.json`). Run `node "<repo>/scripts/apply_permissions.mjs" all` after installing new extensions, or set `"autoApplyPermissions": false` / pass `--no-auto-perms` to opt out.
+8. **Stale lock cleanup (safe scope only)**:
    ```bash
    node "<repo>/scripts/doctor.mjs" heal --dry-run
    node "<repo>/scripts/doctor.mjs" heal
