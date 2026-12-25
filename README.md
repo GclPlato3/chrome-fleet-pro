@@ -38,8 +38,11 @@ Looking for just the lightweight picker/CLI/MCP? Check out [chrome-fleet](https:
 | **Crash-safe JSONL checkpointing (`--jsonl-out`, `--resume`)** | — | ✅ |
 | **Passive XHR/Fetch packet capture (`--capture`, `--save-capture`, `--block-static`)** | — | ✅ |
 | **Auto dialog handling (`--dialog accept\|dismiss`) &amp; download dir** | — | ✅ |
-| **Human-gate escalation (`pending_human` dead-letter JSONL, zero bypass)** | — | ✅ |
-| **Doctor v2: `proxyController` `domestic_safe` check + `heal` stale locks** | — | ✅ |
+| **Cloudflare 5s-shield / Turnstile helper (`--cf-bypass`, no token needed, default ON)** | — | ✅ |
+| **云码 (jfbym.com) captcha lane + reCAPTCHA funnel (`--captcha-*`, `--recaptcha*`, bring your own token)** | — | ✅ |
+| **Standalone single-page solver CLI `solve.mjs`** | — | ✅ |
+| **Human-gate escalation (`pending_human` dead-letter JSONL + optional `--on-gate-webhook`)** | — | ✅ |
+| **Doctor v2: `proxyController` `domestic_safe` check + `heal` stale locks (`--kill-batch-orphans`)** | — | ✅ |
 | **Drop-in `templates/AGENTS_RULES.md` unattended autonomy playbook** | — | ✅ |
 
 ## Architecture / 全链路架构
@@ -81,7 +84,35 @@ node scripts/batch_fetch.mjs \
 
 - Every completed item flushes immediately via `fs.fsyncSync` — crash or Ctrl+C safe.
 - Re-running with `--resume` skips `ok: true` URLs and retries only failed/unfinished items.
-- Verification/CAPTCHA gates are **never bypassed**; they are flagged `status: "pending_human"`, appended to `out/batch.jsonl.pending_human.jsonl`, and skipped so the rest of the queue completes cleanly (pass `--on-gate stop` to exit `2` immediately instead).
+- Gates are handled in order: Cloudflare 5s-shield/Turnstile helper (no token) → reCAPTCHA funnel → explicit captcha selector. Anything still unsolved is flagged `status: "pending_human"`, appended to `out/batch.jsonl.pending_human.jsonl` (and optionally POSTed to `--on-gate-webhook <url>`), and skipped so the rest of the queue completes cleanly (pass `--on-gate stop` to exit `2` immediately instead).
+
+### 2.5 Solver lane: Cloudflare + 云码 (bring your own token) / 打码与过盾车道
+
+```bash
+# Cloudflare 5s shield / Turnstile (no token needed; ON by default, disable with --no-cf-bypass)
+node scripts/solve.mjs --account work --url "https://example.com" --challenge auto
+
+# 云码 (jfbym.com) image captcha — buy your own token at jfbym.com, pass it via env/flag/config
+export YUNMA_TOKEN="your-own-token"                     # or --yunma-token <token>
+node scripts/batch_fetch.mjs --account work --url-file urls.txt \
+  --captcha-selector "#captcha-img" --captcha-type 10112 \
+  --captcha-input "#captcha-input" --captcha-submit "#submit" \
+  --captcha-retry 2 --jsonl-out out/batch.jsonl --resume
+
+# reCAPTCHA v2/v3 token funnel + injection
+node scripts/batch_fetch.mjs --account work --url "https://example.com/form" \
+  --recaptcha --recaptcha-v3 --recaptcha-action submit --recaptcha-min-score 0.7
+
+# Token helpers (never prints the raw token — masked tail only)
+node scripts/batch_fetch.mjs --yunma-types
+node scripts/batch_fetch.mjs --yunma-balance
+node scripts/doctor.mjs solver [--balance]
+```
+
+- **Supported Yunma answer modes**: text (`10110/10111/10112/10113/10203/50103`), sliders (`20110/20111/20112/20113` via `--captcha-slider` / `--captcha-background-selector`), click-the-text / ordered clicks (`30100/30103/30104/88888`), rotation (`900011` via `--captcha-rotate-selector` or slider `--captcha-rotate-px-per-degree`), plus verify + auto refund (`--captcha-verify-js`, `--captcha-fail-text`, `--captcha-retry`, `--no-captcha-refund`).
+- **Token resolution order**: `--yunma-token` flag → env `solver.yunma.tokenEnv` (`YUNMA_TOKEN` by default) → `solver.yunma.token` in `~/.config/chrome-fleet/accounts.json` → `~/.config/chrome-fleet/yunma.json` (`{ "token": "..." }`). Optional config fallbacks (defaults shown): `challenge: "auto"`, `humanize: true`, `cloudflare: { bypass: true, timeoutMs: 30000, checkIntervalMs: 2000 }`.
+- **Zero personal data in the repo**: no tokens, accounts, emails, or local paths are committed; each user buys their own token at jfbym.com.
+- **Exit codes**: `2` challenge with `--challenge stop`, `3` pending_human items / partial failures.
 
 ### 3. Enhanced CLI &amp; Doctor v2 / 强化命令与自愈巡检
 
@@ -96,6 +127,7 @@ node scripts/chrome_cdp.mjs dialog work 0 accept
 node scripts/doctor.mjs status
 node scripts/doctor.mjs heal --dry-run
 node scripts/doctor.mjs heal
+node scripts/doctor.mjs heal --kill-batch-orphans   # force-kill browser PIDs matching doctor.batchLockDirs / doctor.orphanMatch
 node scripts/doctor.mjs find-tab "github"
 ```
 
@@ -124,7 +156,7 @@ node scripts/doctor.mjs find-tab "github"
 ## Security &amp; Ethics / 安全与合规边界
 
 - **Default-on full automation permissions / 默认全开自动化权限**: In `chrome-fleet-pro`, `autoApplyPermissions` defaults to `true`. On each profile's first launch via `chrome_cdp.mjs ensure|open`, `batch_fetch.mjs`, or `mcp_wrapper.mjs` (or anytime via `node scripts/apply_permissions.mjs all`), it automatically enables Developer Mode, extension access flags (`fileAccess`, `incognitoAccess`, `userScriptsAccess`, `ON_ALL_SITES`), allows multiple downloads / clipboard / popups / sound, blocks notification prompts, and disables download "Save As" dialogs — writing a `.chrome-fleet-perms.json` stamp so it runs only once per profile. Set `"autoApplyPermissions": false` in `accounts.json` or pass `--no-auto-perms` to disable. It **never** touches OS password/biometric locks.
-- **No CAPTCHA / anti-bot bypass**: This repository intentionally contains **no** CAPTCHA solvers or Cloudflare/Turnstile bypass code. Verification gates escalate cleanly to `pending_human`.
+- **Default-on solver lane (bring your own token)**: Cloudflare 5s-shield / Turnstile help is enabled by default (`--no-cf-bypass` to opt out, never needs a token). 云码 captcha / reCAPTCHA funnel lanes call `api.jfbym.com` with **your own token** (flag, env `YUNMA_TOKEN`, or local config outside the repo). Nothing personal is embedded in the repository; empty of a token, the lane silently degrades to `pending_human` escalation.
 - **Loopback only (`127.0.0.1`)**: Never expose CDP ports or proxy controller endpoints to untrusted networks.
 - **No cookie copying** across profile directories; sign in once per isolated profile.
 

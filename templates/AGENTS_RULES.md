@@ -13,7 +13,9 @@ Paste or adapt these rules into your project's `AGENTS.md` / `CLAUDE.md` to pair
 ## 3. Never Block on Dialogs or Human Gates
 - Always enable `--dialog accept` (or `dismiss`), hard `--timeout`, and crash-safe `--jsonl-out <file> --resume` on unattended batches.
 - Never trigger native OS file picker dialogs — always use `chrome_cdp.mjs upload` (or MCP `upload_file` with `filePaths`).
-- When a single item hits a hard human gate (payment, irreversible action, login/2FA, or CAPTCHA/verification check), mark it `pending_human` in the separate human TODO JSONL queue and continue processing the remaining items immediately.
+- When a single item hits a hard human gate (payment, irreversible action, login/2FA, or an unsolved CAPTCHA/verification check), mark it `pending_human` in the separate human TODO JSONL queue and continue processing the remaining items immediately.
+- Gates are auto-solved in order when configured: Cloudflare 5s-shield/Turnstile (default ON, no token) → reCAPTCHA funnel → captcha selector lane. Bring your own 云码 (jfbym.com) token via `YUNMA_TOKEN` / `--yunma-token` / local config only; never hardcode or commit tokens or personal account info. If no solver applies, fall back to `pending_human` (optionally notify `--on-gate-webhook <url>`).
+- Check solver readiness with `node "<repo>/scripts/doctor.mjs" solver` (tokens are masked).
 
 ## 4. Context-Efficient Agent Loops
 - Never automate lists, tables, or paginated feeds with one-by-one click + snapshot loops. Inspect the DOM structure once, run a single `eval` / batch script to save compact JSON/CSV to disk, and read only the summary.

@@ -3,7 +3,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractConfigFlag, loadConfig } from '../lib/config.mjs';
-import { checkTcp, fetchJson } from '../lib/platform.mjs';
+import { checkTcp, fetchJson, sleep } from '../lib/platform.mjs';
+import {
+  createSolverCliState,
+  resolveSolverOptions,
+  solverStatus,
+} from '../lib/solver_options.mjs';
 
 const LOCK_FILENAMES = ['SingletonLock', 'lockfile', 'parent.lock'];
 
@@ -195,11 +200,50 @@ async function cmdStatus(config) {
     platform: process.platform,
     config_path: config.sourcePath,
     proxy: proxyConn || proxyController ? { ...(proxyConn || {}), ...(proxyController ? { controller: proxyController } : {}) } : null,
+    solver: solverStatus(config),
     local_services: localServices,
     chrome_accounts: accounts,
     unported_chrome_pids: extractUnportedChromePids(procs),
     stale_batch_locks: staleLocks,
   };
+}
+
+function isBrowserProcess(p, platform = process.platform) {
+  const name = String(p.name || '').toLowerCase();
+  const cmd = String(p.cmd || '').toLowerCase();
+  if (platform === 'win32') {
+    return ['chrome.exe', 'firefox.exe', 'msedge.exe', 'brave.exe'].includes(path.basename(name));
+  }
+  return /google chrome\.app|chromium|google-chrome|firefox/.test(cmd);
+}
+
+/**
+ * Browser processes whose command line references a configured batch lock root (or any
+ * doctor.orphanMatch substring, e.g. a custom browser runtime folder).
+ */
+export function findBatchOrphanPids(procs, config, platform = process.platform) {
+  const roots = (config.doctor.batchLockDirs || []).map((d) => String(d).toLowerCase());
+  const extra = (config.doctor.orphanMatch || []).map((s) => String(s).toLowerCase());
+  const out = [];
+  for (const p of procs) {
+    if (!isBrowserProcess(p, platform)) continue;
+    const cmd = String(p.cmd || '').toLowerCase();
+    if (roots.some((r) => r && cmd.includes(r)) || extra.some((e) => e && cmd.includes(e))) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+async function killPid(pid, platform = process.platform) {
+  if (platform === 'win32') {
+    execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } else {
+    process.kill(pid, 'SIGKILL');
+  }
 }
 
 async function cmdFindTab(config, keyword) {
@@ -218,8 +262,31 @@ async function cmdFindTab(config, keyword) {
   return { keyword, match_count: matches.length, matches };
 }
 
-function cmdHeal(config, dryRun = false) {
-  const procs = scanBrowserProcesses();
+async function cmdHeal(config, { dryRun = false, killBatchOrphans = false } = {}) {
+  let procs = scanBrowserProcesses();
+  const orphanProcs = killBatchOrphans ? findBatchOrphanPids(procs, config) : [];
+  const killedPids = [];
+  const killErrors = [];
+
+  if (killBatchOrphans && !dryRun && orphanProcs.length > 0) {
+    for (const p of orphanProcs) {
+      try {
+        await killPid(p.pid);
+        killedPids.push(p.pid);
+      } catch (err) {
+        try {
+          process.kill(p.pid, 0);
+          killErrors.push({ pid: p.pid, error: err?.message || String(err) });
+        } catch {
+          // Process already exited alongside its tree parent.
+          killedPids.push(p.pid);
+        }
+      }
+    }
+    await sleep(300);
+    procs = scanBrowserProcesses();
+  }
+
   const stale = findStaleLocks(config.doctor.batchLockDirs, procs);
   const removed = [];
   const errors = [];
@@ -235,9 +302,14 @@ function cmdHeal(config, dryRun = false) {
     }
   }
   return {
-    ok: errors.length === 0,
+    ok: errors.length === 0 && killErrors.length === 0,
     dry_run: dryRun,
+    kill_batch_orphans: killBatchOrphans,
+    orphan_pids: orphanProcs.map((p) => p.pid),
+    killed_pids: killedPids,
+    kill_errors: killErrors,
     configured_batch_lock_dirs: config.doctor.batchLockDirs,
+    configured_orphan_match: config.doctor.orphanMatch,
     stale_found: stale.length,
     stale_locks: stale,
     removed_locks: removed,
@@ -245,14 +317,37 @@ function cmdHeal(config, dryRun = false) {
   };
 }
 
+async function cmdSolver(config, wantBalance = false) {
+  const status = solverStatus(config);
+  if (wantBalance) {
+    const solver = resolveSolverOptions(createSolverCliState(), config);
+    if (!solver.yunma.client) {
+      status.yunma.balance = { ok: false, error: 'No yunma token configured' };
+    } else {
+      try {
+        const score = await solver.yunma.client.score();
+        status.yunma.balance = score;
+      } catch (err) {
+        status.yunma.balance = { ok: false, error: err?.message || String(err) };
+      }
+    }
+  }
+  return status;
+}
+
 function printHelp() {
   console.log(`chrome-fleet-pro doctor — Self-healing health check & cross-profile tab finder
 
 Usage:
   node scripts/doctor.mjs status [--config <path>]
+  node scripts/doctor.mjs solver [--balance] [--config <path>]
   node scripts/doctor.mjs find-tab <keyword> [--config <path>]
   node scripts/doctor.mjs check-ports <port1> [port2 ...] [--config <path>]
-  node scripts/doctor.mjs heal [--dry-run] [--config <path>]
+  node scripts/doctor.mjs heal [--dry-run] [--kill-batch-orphans] [--config <path>]
+
+heal --kill-batch-orphans force-kills browser processes whose command line references a
+configured doctor.batchLockDirs root or any doctor.orphanMatch substring, then cleans locks.
+solver --balance calls the 云码 balance endpoint (token is never printed; only masked tail).
 `);
 }
 
@@ -270,6 +365,10 @@ async function main() {
     console.log(JSON.stringify(await cmdStatus(config), null, 2));
     return;
   }
+  if (cmd === 'solver') {
+    console.log(JSON.stringify(await cmdSolver(config, rest.includes('--balance')), null, 2));
+    return;
+  }
   if (cmd === 'find-tab') {
     console.log(JSON.stringify(await cmdFindTab(config, rest.join(' ')), null, 2));
     return;
@@ -280,10 +379,13 @@ async function main() {
     return;
   }
   if (cmd === 'heal') {
-    console.log(JSON.stringify(cmdHeal(config, rest.includes('--dry-run')), null, 2));
+    console.log(JSON.stringify(await cmdHeal(config, {
+      dryRun: rest.includes('--dry-run'),
+      killBatchOrphans: rest.includes('--kill-batch-orphans'),
+    }), null, 2));
     return;
   }
-  throw new Error(`Unknown command "${cmd}". Expected: status | find-tab <keyword> | check-ports [port...] | heal [--dry-run]`);
+  throw new Error(`Unknown command "${cmd}". Expected: status | solver [--balance] | find-tab <keyword> | check-ports [port...] | heal [--dry-run] [--kill-batch-orphans]`);
 }
 
 main().catch((err) => {

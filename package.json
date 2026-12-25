@@ -1,6 +1,6 @@
 {
   "name": "chrome-fleet-pro",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Full-power zero-prompt multi-account Chrome router, unattended CDP batch/XHR capture engine, self-healing doctor, and lazy MCP wrapper for AI agents on Windows & macOS (Chrome 136+).",
   "type": "module",
   "license": "MIT",
@@ -10,6 +10,7 @@
   "bin": {
     "chrome-fleet-pro": "./scripts/chrome_cdp.mjs",
     "chrome-fleet-batch": "./scripts/batch_fetch.mjs",
+    "chrome-fleet-solve": "./scripts/solve.mjs",
     "chrome-fleet-mcp": "./scripts/mcp_wrapper.mjs",
     "chrome-fleet-doctor": "./scripts/doctor.mjs"
   },

@@ -35,7 +35,10 @@ Use this skill for multi-account browser automation and unattended batch workflo
    ```
 4. **Never hang on human gates or dialogs**:
    - Always pass `--dialog accept` (or `dismiss`) for unattended runs.
-   - Verification/CAPTCHA gates are **never bypassed**; `batch_fetch.mjs` flags them as `status: "pending_human"`, appends them to `<jsonl-out>.pending_human.jsonl`, and continues the rest of the queue.
+   - Gates are solved in order: Cloudflare 5s-shield/Turnstile (`--cf-bypass`, default ON, no token) → reCAPTCHA funnel (`--recaptcha*`, needs `--yunma-token`/`YUNMA_TOKEN`) → captcha selector lane (`--captcha-selector ...`, needs Yunma token). Each user brings their own jfbym.com token; never commit tokens.
+   - Anything still unsolved is flagged `status: "pending_human"`, appended to `<jsonl-out>.pending_human.jsonl` (optionally POSTed to `--on-gate-webhook`), and the rest of the queue continues. `--challenge continue` skips solving entirely; `--challenge stop` exits `2` at the first unsolved gate.
+   - One-off page solving: `node scripts/solve.mjs --account <key> --url <url> [solver flags]`.
+   - Token readiness / balance: `node scripts/doctor.mjs solver [--balance]` (token is masked; raw value never printed).
 5. **No native OS file dialogs**:
    - Always upload via `chrome_cdp.mjs upload <account> <tab> auto /abs/path/to/file.png` (dual-path `DOM.setFileInputFiles` + `DataTransfer.drop`).
 6. **Batch extraction over click loops**:
@@ -47,4 +50,5 @@ Use this skill for multi-account browser automation and unattended batch workflo
    ```bash
    node "<repo>/scripts/doctor.mjs" heal --dry-run
    node "<repo>/scripts/doctor.mjs" heal
+   node "<repo>/scripts/doctor.mjs" heal --kill-batch-orphans
    ```

@@ -3,13 +3,14 @@
  * chrome-fleet-pro batch_fetch.mjs
  *
  * Zero-dependency unattended CDP batch fetch, passive XHR/fetch capture,
- * dialog auto-handling, crash-safe JSONL checkpointing (--resume), and
- * human-in-the-loop escalation (pending_human dead-letter queue).
+ * dialog auto-handling, crash-safe JSONL checkpointing (--resume),
+ * human-in-the-loop escalation (pending_human dead-letter queue), and an
+ * optional full-power solver lane (Cloudflare 5s-shield/Turnstile helper +
+ * bring-your-own-token 云码 jfbym.com captcha / reCAPTCHA funnel).
  *
- * Note: This tool does NOT bypass CAPTCHAs or anti-bot challenges. When a
- * verification gate is detected, the item is cleanly flagged as
- * status="pending_human" (and recorded to the human TODO JSONL) so the rest
- * of the batch keeps running without hanging.
+ * When a verification gate is detected and no solver applies, the item is
+ * cleanly flagged as status="pending_human" (and recorded to the human TODO
+ * JSONL) so the rest of the batch keeps running without hanging.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,28 +18,26 @@ import { openCdpSession } from '../lib/cdp.mjs';
 import { extractConfigFlag, loadConfig, resolveAccount } from '../lib/config.mjs';
 import { ensurePermissionsBaseline } from '../lib/permissions.mjs';
 import { ensureAccountRunning, fetchJson, isEndpointAlive, sleep } from '../lib/platform.mjs';
+import {
+  clickElement,
+  exportSession,
+  probePage,
+  scrollPage,
+} from '../lib/captcha.mjs';
+import { runGatePipeline } from '../lib/gate_runner.mjs';
+import {
+  SOLVER_FLAGS_HELP,
+  consumeSolverFlag,
+  createSolverCliState,
+  resolveSolverOptions,
+} from '../lib/solver_options.mjs';
+import { YUNMA_TYPES } from '../lib/yunma.mjs';
 
 const STATIC_URL_PATTERNS = [
   '*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.avif', '*.svg', '*.ico', '*.bmp',
   '*.mp4', '*.webm', '*.mp3', '*.ogg', '*.wav', '*.woff', '*.woff2', '*.ttf', '*.otf',
 ];
 const CSS_URL_PATTERNS = ['*.css'];
-
-const GATE_DETECT_JS = `(() => {
-  const title = (document.title || '').toLowerCase();
-  const body = (document.body?.innerText || '').slice(0, 1200).toLowerCase();
-  const checks = [
-    ['cloudflare_turnstile', () => Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'))],
-    ['cf_challenge_page', () => title.includes('just a moment') || title.includes('attention required') || body.includes('checking your browser before accessing')],
-    ['recaptcha', () => Boolean(document.querySelector('iframe[src*="recaptcha/api2"], iframe[src*="recaptcha/enterprise"], .g-recaptcha'))],
-    ['hcaptcha', () => Boolean(document.querySelector('iframe[src*="hcaptcha.com"], .h-captcha'))],
-    ['geetest', () => Boolean(document.querySelector('.geetest_holder, .geetest_captcha'))],
-  ];
-  for (const [name, fn] of checks) {
-    try { if (fn()) return name; } catch {}
-  }
-  return null;
-})()`;
 
 function printHelp() {
   console.log(`chrome-fleet-pro batch — Unattended CDP batch fetch & passive XHR capture
@@ -61,13 +60,16 @@ Execution & resilience:
   --jsonl-out <file>       Append per-URL result JSONL immediately (crash-safe)
   --human-queue <file>     Separate JSONL for pending_human items
   --resume                 Skip URLs already recorded ok=true in --jsonl-out
-  --on-gate continue|stop  When a CAPTCHA/verification gate is hit (default: continue)
+  --on-gate continue|stop  When a CAPTCHA/verification gate remains unsolved (default: continue)
+  --on-gate-webhook <url>  POST a JSON event when an item lands in pending_human
   --dialog accept|dismiss  Auto-handle alert/confirm/prompt/beforeunload
   --dialog-text <text>     Optional prompt reply text for --dialog accept
   --keep-tabs              Keep opened tabs alive after finishing
   --no-auto-perms          Skip automatic full permission baseline on first boot
 
-Capture & filtering:
+${SOLVER_FLAGS_HELP}
+
+Capture, actions & filtering:
   --capture <substr>       Capture XHR/fetch responses whose URL includes substr (repeatable)
   --capture-regex <re>     Capture responses matching regex
   --capture-method <verb>  Filter captured method (e.g. GET, POST)
@@ -75,17 +77,24 @@ Capture & filtering:
   --save-capture <dir>     Write every captured packet JSON + index.jsonl
   --max-capture <n>        Max captured packets embedded in stdout summary (default: 20)
   --header "Name: Value"   Extra HTTP request header (repeatable)
-  --block <pattern>        URL block pattern (repeatable)
+  --block <pattern>        URL block pattern (repeatable, CDP wildcard)
+  --block-regex <re>       URL block regex via Fetch interception (repeatable)
   --block-static           Block images, media, and fonts
   --block-css              Block stylesheets
   --console                Capture console.* calls and uncaught exceptions
+  --console-out <file>     Append captured console entries as JSONL
+  --console-max <n>        Max console entries embedded in stdout summary (default: 200)
   --download-dir <dir>     Allow downloads directly into dir (no Save-As dialog)
+  --click <css>            Click an element after gates settle (repeatable)
+  --after-click-wait <sec> Wait after --click actions (default: 0.5)
+  --scroll <spec>          top|bottom|half|<px> scroll before extraction
 
-Extraction:
+Extraction & session:
   --selector <css>         Extract innerText of matching element
   --wait-selector <css>    Wait until selector appears before extracting
   --js <expr>              Evaluate JS expression and store return value
   --screenshot-dir <dir>   Save a PNG screenshot per URL
+  --export-session <file>  Save cookies + localStorage JSON (auto-suffixed per URL)
   --quiet                  Suppress progress logs on stderr
 
 Exit codes:
@@ -126,11 +135,21 @@ function parseArgs(argv) {
     blockCss: false,
     captureConsole: false,
     downloadDir: null,
+    consoleOut: null,
+    consoleMax: 200,
+    blockRegexes: [],
+    clicks: [],
+    afterClickWaitMs: 500,
+    scrollSpec: null,
+    exportSession: null,
+    onGateWebhook: null,
+    solver: createSolverCliState(),
     selector: null,
     waitSelector: null,
     jsExpr: null,
     screenshotDir: null,
     quiet: false,
+    multi: false,
     help: false,
   };
 
@@ -170,10 +189,19 @@ function parseArgs(argv) {
       const idx = raw.indexOf(':');
       if (idx > 0) opts.headers[raw.slice(0, idx).trim()] = raw.slice(idx + 1).trim();
     } else if (a === '--block') opts.blockPatterns.push(next());
+    else if (a === '--block-regex') opts.blockRegexes.push(new RegExp(next()));
     else if (a === '--block-static') opts.blockStatic = true;
     else if (a === '--block-css') opts.blockCss = true;
     else if (a === '--console') opts.captureConsole = true;
+    else if (a === '--console-out') opts.consoleOut = path.resolve(next());
+    else if (a === '--console-max') opts.consoleMax = Math.max(0, Number.parseInt(next(), 10) || 200);
     else if (a === '--download-dir') opts.downloadDir = path.resolve(next());
+    else if (a === '--click') opts.clicks.push(next());
+    else if (a === '--after-click-wait') opts.afterClickWaitMs = Math.max(0, Math.round(Number(next()) * 1000) || 0);
+    else if (a === '--scroll') opts.scrollSpec = next();
+    else if (a === '--export-session') opts.exportSession = path.resolve(next());
+    else if (a === '--on-gate-webhook') opts.onGateWebhook = next();
+    else if (consumeSolverFlag(a, next, opts.solver)) {}
     else if (a === '--selector') opts.selector = next();
     else if (a === '--wait-selector') opts.waitSelector = next();
     else if (a === '--js') opts.jsExpr = next();
@@ -264,7 +292,7 @@ async function closeTarget(port, id) {
   }
 }
 
-async function fetchSingle(port, inputUrl, seq, opts) {
+async function fetchSingle(port, inputUrl, seq, opts, solver) {
   const startedAt = new Date().toISOString();
   const tab = await openBlankTarget(port);
   if (!tab?.id || !tab?.webSocketDebuggerUrl) {
@@ -296,6 +324,17 @@ async function fetchSingle(port, inputUrl, seq, opts) {
     if (blocked.length > 0) {
       await cdp.send('Network.setBlockedURLs', { urls: blocked });
     }
+    if (opts.blockRegexes.length > 0) {
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      cdp.on('Fetch.requestPaused', (params) => {
+        const url = params.request?.url || '';
+        const hit = opts.blockRegexes.some((re) => { re.lastIndex = 0; return re.test(url); });
+        const call = hit
+          ? cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' })
+          : cdp.send('Fetch.continueRequest', { requestId: params.requestId });
+        call.catch(() => {});
+      });
+    }
 
     if (opts.downloadDir) {
       fs.mkdirSync(opts.downloadDir, { recursive: true });
@@ -316,7 +355,7 @@ async function fetchSingle(port, inputUrl, seq, opts) {
       });
     }
 
-    if (opts.captureConsole) {
+    if (opts.captureConsole || opts.consoleOut) {
       cdp.on('Runtime.consoleAPICalled', (params) => {
         const text = (params.args || []).map((a) => a.value ?? a.description ?? a.type).join(' ');
         consoleEvents.push({ kind: 'console', type: params.type, text: String(text).slice(0, 400) });
@@ -416,25 +455,44 @@ async function fetchSingle(port, inputUrl, seq, opts) {
       await Promise.allSettled(pendingCaptures);
     }
 
-    const pageInfoRes = await cdp.send('Runtime.evaluate', {
-      expression: `({ url: location.href, title: document.title || '', gate: ${GATE_DETECT_JS} })`,
-      returnByValue: true,
+    const gateResult = await runGatePipeline(cdp, solver, {
+      waitMs: opts.waitMs,
+      log: (m) => { if (!opts.quiet) process.stderr.write(`[batch_fetch] ${m}\n`); },
     });
-    const pageInfo = pageInfoRes?.result?.value || { url: inputUrl, title: '', gate: null };
+    const pageInfo = gateResult.probe || { url: inputUrl, title: '', gate: null };
+    const solverExtras = {
+      ...(gateResult.challenge ? { challenge: gateResult.challenge } : {}),
+      ...(gateResult.cf_bypass ? { cf_bypass: gateResult.cf_bypass } : {}),
+      ...(gateResult.captcha ? { captcha: gateResult.captcha } : {}),
+      ...(gateResult.recaptcha ? { recaptcha: gateResult.recaptcha } : {}),
+    };
 
-    if (pageInfo.gate) {
+    if (gateResult.blocked) {
       return {
         ok: false,
         status: 'pending_human',
-        gate: pageInfo.gate,
+        gate: gateResult.gate || pageInfo.gate || null,
         input_url: inputUrl,
         url: pageInfo.url,
         title: pageInfo.title,
         port,
         started_at: startedAt,
         finished_at: new Date().toISOString(),
+        ...solverExtras,
         dialogs,
       };
+    }
+
+    let clickResults = null;
+    if (opts.clicks.length > 0) {
+      clickResults = [];
+      for (const sel of opts.clicks) {
+        clickResults.push(await clickElement(cdp, sel, { humanize: solver.humanize }));
+      }
+      if (opts.afterClickWaitMs > 0) await sleep(opts.afterClickWaitMs);
+    }
+    if (opts.scrollSpec) {
+      await scrollPage(cdp, opts.scrollSpec);
     }
 
     let extractedText = null;
@@ -472,6 +530,48 @@ async function fetchSingle(port, inputUrl, seq, opts) {
       }
     }
 
+    let sessionExport = null;
+    if (opts.exportSession) {
+      let sessionFile = opts.exportSession;
+      if (opts.multi) {
+        const ext = path.extname(sessionFile) || '.json';
+        const stem = sessionFile.slice(0, sessionFile.length - (path.extname(sessionFile) || '').length);
+        let host = 'page';
+        try { host = new URL(pageInfo.url).hostname; } catch {}
+        sessionFile = `${stem}_${seq}_${safeSlug(host)}${ext}`;
+      }
+      sessionExport = await exportSession(cdp, sessionFile, pageInfo.url);
+    }
+
+    let consoleOutFile = null;
+    if (opts.consoleOut && consoleEvents.length > 0) {
+      fs.mkdirSync(path.dirname(opts.consoleOut), { recursive: true });
+      fs.appendFileSync(
+        opts.consoleOut,
+        `${consoleEvents.map((e) => JSON.stringify({ seq, url: inputUrl, ...e })).join('\n')}\n`,
+        'utf8',
+      );
+      consoleOutFile = opts.consoleOut;
+    }
+
+    const finalProbe = await probePage(cdp).catch(() => null);
+    if (finalProbe?.blocked) {
+      return {
+        ok: false,
+        status: 'pending_human',
+        gate: finalProbe.gate || null,
+        input_url: inputUrl,
+        url: finalProbe.url || pageInfo.url,
+        title: finalProbe.title || pageInfo.title,
+        port,
+        started_at: startedAt,
+        finished_at: new Date().toISOString(),
+        ...solverExtras,
+        ...(finalProbe.markers?.length ? { challenge: { markers: finalProbe.markers, title: finalProbe.title || '' } } : {}),
+        dialogs,
+      };
+    }
+
     return {
       ok: true,
       status: 'ok',
@@ -483,7 +583,15 @@ async function fetchSingle(port, inputUrl, seq, opts) {
       ...(opts.selector ? { selector_text: extractedText } : {}),
       ...(opts.jsExpr ? { js_result: jsResult } : {}),
       ...(captureEnabled ? { capture_count: captured.length, captures: captured.slice(0, opts.maxCapture) } : {}),
-      ...(opts.captureConsole ? { console: consoleEvents } : {}),
+      ...(clickResults ? { clicks: clickResults } : {}),
+      ...(opts.scrollSpec ? { scrolled: opts.scrollSpec } : {}),
+      ...((opts.captureConsole || opts.consoleOut) ? {
+        console: consoleEvents.slice(0, opts.consoleMax),
+        ...(consoleEvents.length > opts.consoleMax ? { console_truncated: consoleEvents.length - opts.consoleMax } : {}),
+      } : {}),
+      ...(consoleOutFile ? { console_out: consoleOutFile } : {}),
+      ...solverExtras,
+      ...(sessionExport ? { session_export: sessionExport } : {}),
       ...(dialogs.length > 0 ? { dialogs } : {}),
       ...(screenshotFile ? { screenshot: screenshotFile } : {}),
     };
@@ -495,11 +603,35 @@ async function fetchSingle(port, inputUrl, seq, opts) {
   }
 }
 
-async function runWithRetries(port, inputUrl, seq, opts) {
+async function postGateWebhook(url, rec, accountLabel) {
+  const payload = {
+    event: 'pending_human',
+    account: accountLabel,
+    status: rec.status,
+    gate: rec.gate || null,
+    input_url: rec.input_url || rec.url || null,
+    url: rec.url || null,
+    title: rec.title || '',
+    timestamp: new Date().toISOString(),
+  };
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+async function runWithRetries(port, inputUrl, seq, opts, solver) {
   let lastErr = null;
   for (let attempt = 0; attempt <= opts.retries; attempt++) {
     try {
-      const res = await fetchSingle(port, inputUrl, seq, opts);
+      const res = await fetchSingle(port, inputUrl, seq, opts, solver);
       return { ...res, attempts: attempt + 1 };
     } catch (err) {
       lastErr = err;
@@ -526,15 +658,50 @@ async function main() {
     return;
   }
 
+  // Load config when available (needed for solver defaults and token fallbacks); tolerate
+  // a missing config only for pure --port / info-flag invocations.
+  let config = null;
+  try {
+    config = loadConfig({ configPath });
+  } catch (err) {
+    const infoOnly = opts.solver.yunmaTypes || opts.solver.yunmaBalance || Boolean(opts.solver.yunmaRefund);
+    if (!opts.port && !infoOnly) throw err;
+  }
+
+  const solver = resolveSolverOptions(opts.solver, config);
+
+  if (opts.solver.yunmaTypes) {
+    console.log(JSON.stringify({ types: YUNMA_TYPES }, null, 2));
+    return;
+  }
+  if (opts.solver.yunmaBalance || opts.solver.yunmaRefund) {
+    if (!solver.yunma.client) {
+      throw new Error('No yunma token found. Pass --yunma-token, set YUNMA_TOKEN, or configure solver.yunma.token.');
+    }
+    if (opts.solver.yunmaBalance) {
+      const score = await solver.yunma.client.score();
+      console.log(JSON.stringify({
+        ...score,
+        token_mask: solver.yunma.tokenMask,
+        token_source: solver.yunma.tokenSource,
+      }, null, 2));
+      return;
+    }
+    const refund = await solver.yunma.client.refund(opts.solver.yunmaRefund);
+    console.log(JSON.stringify(refund, null, 2));
+    return;
+  }
+
   const allUrls = readUrls(opts);
   if (allUrls.length === 0) {
     throw new Error('Provide at least one --url <url> or --url-file <file>. Run with --help for usage.');
   }
+  opts.multi = allUrls.length > 1;
 
   let port = opts.port;
   let accountLabel = port ? `port-${port}` : null;
   if (!port) {
-    const config = loadConfig({ configPath });
+    if (!config) config = loadConfig({ configPath });
     const account = resolveAccount(config, opts.account || config.defaultAccount);
     port = account.port;
     accountLabel = account.key;
@@ -558,7 +725,7 @@ async function main() {
     || (opts.jsonlOut ? `${opts.jsonlOut}.pending_human.jsonl` : null);
 
   if (!opts.quiet) {
-    process.stderr.write(`[batch_fetch] target=${accountLabel} (${port}) total=${allUrls.length} skipped=${allUrls.length - queue.length} pending=${queue.length} concurrency=${opts.concurrency}\n`);
+    process.stderr.write(`[batch_fetch] target=${accountLabel} (${port}) total=${allUrls.length} skipped=${allUrls.length - queue.length} pending=${queue.length} concurrency=${opts.concurrency} challenge=${solver.challenge} cf=${solver.cfBypass ? 'on' : 'off'} yunma=${solver.yunma.client ? `ready(${solver.yunma.tokenSource}:${solver.yunma.tokenMask})` : 'off'}\n`);
   }
 
   if (queue.length === 0) {
@@ -576,16 +743,20 @@ async function main() {
       const idx = cursor++;
       if (idx >= queue.length) break;
       const item = queue[idx];
-      const rec = await runWithRetries(port, item.url, item.seq, opts);
+      const rec = await runWithRetries(port, item.url, item.seq, opts, solver);
       rec.account = accountLabel;
       results.push(rec);
 
-      if (opts.jsonlOut) appendJsonl(opts.jsonlOut, rec);
       if (rec.status === 'pending_human') {
         gateTriggered = true;
+        if (opts.onGateWebhook) {
+          const hook = await postGateWebhook(opts.onGateWebhook, rec, accountLabel);
+          rec.webhook = hook;
+        }
         if (humanQueuePath) appendJsonl(humanQueuePath, rec);
-        if (opts.onGate === 'stop') stopNow = true;
+        if (opts.onGate === 'stop' || solver.challenge === 'stop') stopNow = true;
       }
+      if (opts.jsonlOut) appendJsonl(opts.jsonlOut, rec);
       if (!opts.quiet) {
         process.stderr.write(`[batch_fetch] [${item.seq}/${allUrls.length}] ${rec.status} ${item.url}\n`);
       }
@@ -613,7 +784,7 @@ async function main() {
     results,
   }, null, 2));
 
-  if (gateTriggered && opts.onGate === 'stop') process.exit(2);
+  if (gateTriggered && (opts.onGate === 'stop' || solver.challenge === 'stop')) process.exit(2);
   if (errCount > 0 || humanCount > 0) process.exit(3);
 }
 

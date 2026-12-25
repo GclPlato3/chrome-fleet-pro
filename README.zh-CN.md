@@ -31,12 +31,18 @@
   - `--url` / `--url-file` / `--concurrency` / `--retries`（单条硬超时隔离，不拖垮队列）
   - `--jsonl-out` 每条完成即 `fsync` 落盘，加 `--resume` 自动跳过已完成 `ok: true` 的 URL
   - `--capture` / `--capture-regex` / `--capture-method` / `--save-capture` 被动 XHR/fetch 抓包并按包落盘 JSON + `index.jsonl`
-  - `--dialog accept|dismiss` 自动放行弹窗、`--block-static` / `--block-css` 拦截冗余资源、`--console` 捕获控制台异常、`--download-dir` 免对话框直存
-  - 遇到登录/人机验证关口时**不做任何绕过**，而是秒级标为 `status: "pending_human"` 收入 `.pending_human.jsonl` 人工待办篮，立即继续跑下一条
+  - `--dialog accept|dismiss` 自动放行弹窗、`--block-static` / `--block-css` / `--block-regex` 拦截冗余资源、`--console` / `--console-out` 捕获控制台异常、`--download-dir` 免对话框直存、`--click` / `--scroll` / `--export-session` 动作与会话导出
+  - 遇登录/人机验证关口时先走「过盾 → 云码」求解；仍失败时标为 `status: "pending_human"` 收入 `.pending_human.jsonl` 人工待办篮（可选 `--on-gate-webhook` 推送事件），立即继续跑下一条
+- **打码 / 过盾车道（Node 原生，零依赖 CDP）**：
+  - Cloudflare 五秒盾 / Turnstile 辅助默认开启（`--cf-bypass` / `--no-cf-bypass`、`--cf-timeout`、`--cf-check-interval`，无需 token）
+  - 云码（jfbym.com）全套题型：识别 `101xx`、滑块 `20110–20113`、点选 `301xx/88888`、旋转 `900011`、验证与失败自动退分、重试；reCAPTCHA v2/v3 token 漏斗与注入（`--recaptcha*`）
+  - Token 自带：`--yunma-token` > 环境变量 `YUNMA_TOKEN` > 本机 `accounts.json` `solver.yunma.token` > `~/.config/chrome-fleet/yunma.json`（仓库零个人信息；没 token 自动退回 `pending_human`）
+  - 独立单页求解 CLI：`scripts/solve.mjs`（`--url ... --cf-bypass --captcha-selector ...` / `--recaptcha`）
 - **增强型 CLI `scripts/chrome_cdp.mjs`**：新增 `screenshot [--full-page]`、`pdf`、`wait <selector>`、`dialog accept|dismiss`、`batch`
 - **自愈巡检 Doctor v2 `scripts/doctor.mjs`**：
   - 可选 `doctor.proxyController`（通用 Mihomo/Clash REST API，密钥仅从环境变量读取）自动识别 `global` 全局模式并提示 `domestic_safe: false`
-  - `doctor.mjs heal [--dry-run]` 安全清理已配置 `batchLockDirs` 中无存活进程占用的僵死 `SingletonLock` / `lockfile` / `parent.lock`
+  - `doctor.mjs solver [--balance]` 查看求解器就绪状态与云码余额（仅显示掩码 token）
+  - `doctor.mjs heal [--dry-run] [--kill-batch-orphans]` 安全清理已配置 `batchLockDirs` 中僵死锁文件；`--kill-batch-orphans` 按 `doctor.batchLockDirs` / `doctor.orphanMatch` 强制清理占用浏览器进程
 - **可复用 Agent 规则模板**：[skills/chrome-fleet-pro/SKILL.md](./skills/chrome-fleet-pro/SKILL.md) 与 [templates/AGENTS_RULES.md](./templates/AGENTS_RULES.md)
 
 ## 全链路架构
@@ -73,9 +79,16 @@ node scripts/chrome_cdp.mjs screenshot work 0 out/page.png --full-page
 node scripts/chrome_cdp.mjs pdf work 0 out/page.pdf
 node scripts/chrome_cdp.mjs wait work 0 ".loaded" 15000
 
-# 4. 安全清理批处理僵死锁文件
+# 4. 安全清理批处理僵死锁文件（可强制清理占用进程）
 node scripts/doctor.mjs heal --dry-run
 node scripts/doctor.mjs heal
+node scripts/doctor.mjs heal --kill-batch-orphans
+
+# 5. 打码 / 过盾（自带云码 token；CF 过盾无需 token）
+node scripts/solve.mjs --account work --url "https://example.com" --challenge auto
+node scripts/batch_fetch.mjs --account work --url "https://example.com" --captcha-selector "#captcha" --captcha-input "#answer" --captcha-submit "#go" --jsonl-out out/batch.jsonl --resume
+node scripts/batch_fetch.mjs --yunma-types
+node scripts/doctor.mjs solver
 ```
 
 ### 原生选号路由器
@@ -85,7 +98,7 @@ node scripts/doctor.mjs heal
 ## 安全与合规边界
 
 - **默认全开自动化权限（`autoApplyPermissions: true`）**：首次通过 `chrome_cdp.mjs ensure|open`、`batch_fetch.mjs`、`mcp_wrapper.mjs` 拉起某个档案时，会自动一次性配置开发者模式、扩展全权限（`fileAccess` / `incognitoAccess` / `userScriptsAccess` / `ON_ALL_SITES`）与无弹窗站点/下载权限（多下载、剪贴板、弹窗、声音允许，拦截通知，免“另存为”），并写入 `.chrome-fleet-perms.json` 标记避免重复开页；新装扩展后随时可跑 `node scripts/apply_permissions.mjs all` 刷新（无需 `--yes`）。如需关闭，在 `accounts.json` 设 `"autoApplyPermissions": false` 或传 `--no-auto-perms`。**不会**修改系统级密码/生物识别锁。
-- **不包含任何打码/人机验证绕过代码**：命中验证关口统一记入 `pending_human` 待人工处理。
+- **默认全开求解车道（token 自带）**：Cloudflare 五秒盾 / Turnstile 辅助默认开启（`--no-cf-bypass` 可关闭，无需 token）。云码 / reCAPTCHA 车道用**你自己的 token**（`--yunma-token`、环境变量 `YUNMA_TOKEN` 或仓库外的本机配置），仓库内零 token / 零账号 / 零本地路径；没有 token 时自动退回 `pending_human` 人工待办篮。
 - **仅绑定本机回环 `127.0.0.1`**：切勿将 CDP 或代理控制器端口暴露到公网。
 - **不跨目录拷贝 Cookies**；各独立档案正常登录一次即可。
 

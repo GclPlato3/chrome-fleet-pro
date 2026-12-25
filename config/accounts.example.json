@@ -37,10 +37,26 @@
     "proxy": null,
     "proxyController": null,
     "batchLockDirs": [],
-    "localServices": []
+    "localServices": [],
+    "orphanMatch": []
   },
   "extensions": {
     "pinOnNonDefault": [],
     "reloadIds": []
+  },
+  "solver": {
+    "challenge": "auto",
+    "humanize": true,
+    "yunma": {
+      "token": null,
+      "tokenEnv": "YUNMA_TOKEN",
+      "timeoutMs": 30000,
+      "apiUrl": null
+    },
+    "cloudflare": {
+      "bypass": true,
+      "timeoutMs": 30000,
+      "checkIntervalMs": 2000
+    }
   }
 }

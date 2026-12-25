@@ -24,7 +24,13 @@ jobs:
           node --check lib/config.mjs
           node --check lib/permissions.mjs
           node --check lib/platform.mjs
+          node --check lib/yunma.mjs
+          node --check lib/captcha.mjs
+          node --check lib/cloudflare.mjs
+          node --check lib/solver_options.mjs
+          node --check lib/gate_runner.mjs
           node --check scripts/batch_fetch.mjs
+          node --check scripts/solve.mjs
           node --check scripts/chrome_cdp.mjs
           node --check scripts/mcp_wrapper.mjs
           node --check scripts/doctor.mjs
