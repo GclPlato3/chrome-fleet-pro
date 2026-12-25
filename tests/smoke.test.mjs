@@ -8,6 +8,11 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { loadCompletedUrls } from '../scripts/batch_fetch.mjs';
 import {
+  extractUnportedChromePids,
+  findBatchOrphanPids,
+  validateOrphanMatchPatterns,
+} from '../scripts/doctor.mjs';
+import {
   defaultProfileDirForKey,
   expandPath,
   initConfig,
@@ -94,6 +99,43 @@ test('loadCompletedUrls skips ok=true and retries failures/pending_human', () =>
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('doctor orphan guard rejects generic patterns and protects active accounts across OSes', () => {
+  const { accepted, rejected } = validateOrphanMatchPatterns(['chrome', 'worker', 'abc', 'ruyipage-runtime', 'custom-batch-dir']);
+  assert.deepEqual(accepted, ['ruyipage-runtime', 'custom-batch-dir']);
+  assert.equal(rejected.length, 3);
+
+  const cfg = {
+    accounts: [
+      { key: 'work', port: 9333, profileDir: '/home/user/.local/share/chrome-fleet/work' },
+    ],
+    doctor: {
+      batchLockDirs: ['/home/user/batch-profiles'],
+      orphanMatch: ['chrome', 'custom-batch-dir'],
+    },
+  };
+  const procs = [
+    { pid: 1, name: 'chrome', cmd: '/opt/google/chrome/chrome --user-data-dir=/home/user/batch-profiles/a' },
+    { pid: process.pid, name: 'chrome', cmd: '/opt/google/chrome/chrome --user-data-dir=/home/user/batch-profiles/b' },
+    { pid: 2001, name: 'chrome', cmd: '/opt/google/chrome/chrome --remote-debugging-port=9333 --user-data-dir=/home/user/batch-profiles/overlap' },
+    { pid: 2002, name: 'chrome', cmd: '/opt/google/chrome/chrome --user-data-dir=/home/user/.local/share/chrome-fleet/work' },
+    { pid: 2003, name: 'chrome', cmd: '/opt/google/chrome/chrome --user-data-dir=/home/user/batch-profiles/worker1' },
+    { pid: 2004, name: 'chrome.exe', cmd: 'chrome.exe --user-data-dir=C:\\tmp\\custom-batch-dir\\p1' },
+  ];
+  const linuxRes = findBatchOrphanPids(procs, cfg, 'linux', { includeProtectedMeta: true });
+  assert.deepEqual(linuxRes.orphans.map((p) => p.pid), [2003]);
+  assert.deepEqual(linuxRes.skippedProtectedPids, [2001]);
+  assert.equal(linuxRes.rejectedPatterns.length, 1);
+
+  const winRes = findBatchOrphanPids([procs[5]], cfg, 'win32');
+  assert.deepEqual(winRes.map((p) => p.pid), [2004]);
+
+  assert.deepEqual(extractUnportedChromePids([
+    { pid: 3001, name: '/opt/google/chrome/chrome', cmd: '/opt/google/chrome/chrome https://example.com' },
+    { pid: 3002, name: '/opt/google/chrome/chrome', cmd: '/opt/google/chrome/chrome --remote-debugging-port=9333' },
+    { pid: 3003, name: '/opt/google/chrome/chrome', cmd: '/opt/google/chrome/chrome --type=renderer' },
+  ], 'linux'), [3001]);
 });
 
 test('CLI, doctor proxyController, doctor heal, and permissions guard work end-to-end', async () => {
