@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { extractConfigFlag, loadConfig, resolveAccount } from '../lib/config.mjs';
+import { ensurePermissionsBaseline } from '../lib/permissions.mjs';
 import { ensureAccountRunning, ensureAtLeastOneTab, isEndpointAlive } from '../lib/platform.mjs';
 
 function resolveLocalMcpEntry() {
@@ -50,6 +51,7 @@ function parseArgs(argv) {
   let port = null;
   let accountKey = null;
   let includeExtensions = true;
+  let noAutoPerms = false;
   const passthrough = [];
 
   for (const arg of argv) {
@@ -61,15 +63,17 @@ function parseArgs(argv) {
       if (val) accountKey = val;
     } else if (arg === '--no-extensions') {
       includeExtensions = false;
+    } else if (arg === '--no-auto-perms') {
+      noAutoPerms = true;
     } else {
       passthrough.push(arg);
     }
   }
-  return { port, accountKey, includeExtensions, passthrough };
+  return { port, accountKey, includeExtensions, noAutoPerms, passthrough };
 }
 
 const { configPath, args: restArgs } = extractConfigFlag(process.argv.slice(2));
-const { port: explicitPort, accountKey: explicitAccount, includeExtensions, passthrough } = parseArgs(restArgs);
+const { port: explicitPort, accountKey: explicitAccount, includeExtensions, noAutoPerms, passthrough } = parseArgs(restArgs);
 
 let config = null;
 let targetAccount = null;
@@ -99,6 +103,9 @@ let launchingPromise = null;
 async function ensureChrome() {
   if (await isEndpointAlive(targetPort, 1200)) {
     await ensureAtLeastOneTab(targetPort);
+    if (targetAccount && config && !noAutoPerms) {
+      await ensurePermissionsBaseline(targetAccount, config);
+    }
     return;
   }
   if (!targetAccount) {
@@ -115,6 +122,9 @@ async function ensureChrome() {
         configuredBinary: config?.chromeBinary ?? null,
         timeoutMs: 15000,
       });
+      if (config && !noAutoPerms) {
+        await ensurePermissionsBaseline(targetAccount, config);
+      }
     } catch (err) {
       process.stderr.write(`[chrome-fleet-mcp:${LABEL}] Warning: ${err?.message ?? err}\n`);
     }

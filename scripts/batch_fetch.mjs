@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openCdpSession } from '../lib/cdp.mjs';
 import { extractConfigFlag, loadConfig, resolveAccount } from '../lib/config.mjs';
+import { ensurePermissionsBaseline } from '../lib/permissions.mjs';
 import { ensureAccountRunning, fetchJson, isEndpointAlive, sleep } from '../lib/platform.mjs';
 
 const STATIC_URL_PATTERNS = [
@@ -64,6 +65,7 @@ Execution & resilience:
   --dialog accept|dismiss  Auto-handle alert/confirm/prompt/beforeunload
   --dialog-text <text>     Optional prompt reply text for --dialog accept
   --keep-tabs              Keep opened tabs alive after finishing
+  --no-auto-perms          Skip automatic full permission baseline on first boot
 
 Capture & filtering:
   --capture <substr>       Capture XHR/fetch responses whose URL includes substr (repeatable)
@@ -111,6 +113,7 @@ function parseArgs(argv) {
     dialog: null,
     dialogText: '',
     keepTabs: false,
+    noAutoPerms: false,
     captureSubstrs: [],
     captureRegex: null,
     captureMethod: null,
@@ -155,6 +158,7 @@ function parseArgs(argv) {
       opts.dialog = mode === 'dismiss' ? 'dismiss' : 'accept';
     } else if (a === '--dialog-text') opts.dialogText = next();
     else if (a === '--keep-tabs') opts.keepTabs = true;
+    else if (a === '--no-auto-perms') opts.noAutoPerms = true;
     else if (a === '--capture') opts.captureSubstrs.push(next());
     else if (a === '--capture-regex') opts.captureRegex = new RegExp(next());
     else if (a === '--capture-method') opts.captureMethod = next().toUpperCase();
@@ -535,6 +539,9 @@ async function main() {
     port = account.port;
     accountLabel = account.key;
     await ensureAccountRunning(account, { configuredBinary: config.chromeBinary });
+    if (!opts.noAutoPerms) {
+      await ensurePermissionsBaseline(account, config);
+    }
   } else {
     const alive = await isEndpointAlive(port);
     if (!alive) {

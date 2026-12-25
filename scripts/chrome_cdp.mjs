@@ -10,6 +10,7 @@ import {
   loadConfig,
   resolveAccount,
 } from '../lib/config.mjs';
+import { ensurePermissionsBaseline } from '../lib/permissions.mjs';
 import {
   ensureAccountRunning,
   fetchJson,
@@ -419,16 +420,22 @@ async function main() {
     return;
   }
   if (cmd === 'ensure') {
-    if (!rest[0]) throw new Error('Usage: ensure <account>');
+    if (!rest[0]) throw new Error('Usage: ensure <account> [--no-auto-perms]');
     const account = resolveAccount(config, rest[0]);
     const info = await ensureAccountRunning(account, { configuredBinary: config.chromeBinary });
-    console.log(JSON.stringify({ account: account.key, port: account.port, ...info }, null, 2));
+    const perms = rest.includes('--no-auto-perms')
+      ? { skipped: true, reason: 'cli_flag' }
+      : await ensurePermissionsBaseline(account, config);
+    console.log(JSON.stringify({ account: account.key, port: account.port, ...info, permissions: perms }, null, 2));
     return;
   }
   if (cmd === 'open') {
-    if (!rest[0] || !rest[1]) throw new Error('Usage: open <account> <url>');
+    if (!rest[0] || !rest[1]) throw new Error('Usage: open <account> <url> [--no-auto-perms]');
     const account = resolveAccount(config, rest[0]);
     await ensureAccountRunning(account, { configuredBinary: config.chromeBinary });
+    if (!rest.includes('--no-auto-perms')) {
+      await ensurePermissionsBaseline(account, config);
+    }
     console.log(JSON.stringify(await openUrlViaCdp(account.port, rest[1]), null, 2));
     return;
   }
