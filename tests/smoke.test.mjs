@@ -46,10 +46,17 @@ test('validateAndNormalizeConfig handles pro doctor fields and rejects duplicate
   }, null, 'darwin');
 
   assert.equal(cfg.defaultAccount, 'research');
+  assert.equal(cfg.autoApplyPermissions, true);
   assert.equal(resolveAccount(cfg, 'work').port, 9401);
   assert.equal(cfg.doctor.proxyController.url, 'http://127.0.0.1:9097');
   assert.equal(cfg.doctor.proxyController.secretEnv, 'TEST_CTRL_SECRET');
   assert.equal(cfg.doctor.batchLockDirs.length, 1);
+
+  const optedOut = validateAndNormalizeConfig({
+    autoApplyPermissions: false,
+    accounts: [{ key: 'safe', port: 9405 }],
+  });
+  assert.equal(optedOut.autoApplyPermissions, false);
 
   assert.throws(() => validateAndNormalizeConfig({
     accounts: [
@@ -161,7 +168,10 @@ test('CLI, doctor proxyController, doctor heal, and permissions guard work end-t
     const { stdout: batchHelp } = await execFileAsync(process.execPath, [batchPath, '--help']);
     assert.match(batchHelp, /pending_human/);
 
-    await assert.rejects(() => execFileAsync(process.execPath, [permPath, 'all', '--dev-mode', '--config', cfgPath]));
+    const { stdout: dryPermRaw } = await execFileAsync(process.execPath, [permPath, 'all', '--dry-run', '--config', cfgPath]);
+    const dryPerm = JSON.parse(dryPermRaw);
+    assert.equal(dryPerm.dry_run, true);
+    assert.deepEqual(dryPerm.options, { devMode: true, extensions: true, sitePermissions: true });
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
