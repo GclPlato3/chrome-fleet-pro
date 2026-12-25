@@ -32,7 +32,7 @@ Looking for just the lightweight picker/CLI/MCP? Check out [chrome-fleet](https:
 | Windows Win32 Z-Order Picker &amp; macOS `.app` Router | ✅ | ✅ |
 | Zero-dep CDP CLI (`list` / `ensure` / `open` / `eval` / `upload` / `find-tab`) | ✅ | ✅ |
 | Lazy `chrome-devtools-mcp` wrapper | ✅ | ✅ |
-| Opt-in extension/site baseline (`--yes` required) | ✅ | ✅ |
+| Extension/site automation baseline (Dev Mode, userScripts, no-prompt downloads) | Opt-in (`--yes`) | **Default ON (`autoApplyPermissions: true`)** |
 | **`screenshot` / `pdf` / `wait` / `dialog` CDP commands** | — | ✅ |
 | **Unattended `batch_fetch.mjs` (`--url-file`, `--concurrency`, `--retries`)** | — | ✅ |
 | **Crash-safe JSONL checkpointing (`--jsonl-out`, `--resume`)** | — | ✅ |
@@ -123,10 +123,10 @@ node scripts/doctor.mjs find-tab "github"
 
 ## Security &amp; Ethics / 安全与合规边界
 
+- **Default-on full automation permissions / 默认全开自动化权限**: In `chrome-fleet-pro`, `autoApplyPermissions` defaults to `true`. On each profile's first launch via `chrome_cdp.mjs ensure|open`, `batch_fetch.mjs`, or `mcp_wrapper.mjs` (or anytime via `node scripts/apply_permissions.mjs all`), it automatically enables Developer Mode, extension access flags (`fileAccess`, `incognitoAccess`, `userScriptsAccess`, `ON_ALL_SITES`), allows multiple downloads / clipboard / popups / sound, blocks notification prompts, and disables download "Save As" dialogs — writing a `.chrome-fleet-perms.json` stamp so it runs only once per profile. Set `"autoApplyPermissions": false` in `accounts.json` or pass `--no-auto-perms` to disable. It **never** touches OS password/biometric locks.
 - **No CAPTCHA / anti-bot bypass**: This repository intentionally contains **no** CAPTCHA solvers or Cloudflare/Turnstile bypass code. Verification gates escalate cleanly to `pending_human`.
 - **Loopback only (`127.0.0.1`)**: Never expose CDP ports or proxy controller endpoints to untrusted networks.
 - **No cookie copying** across profile directories; sign in once per isolated profile.
-- **Opt-in permissions**: `scripts/apply_permissions.mjs` requires explicit `--yes` and feature flags, and never modifies OS password/biometric locks.
 
 ## License
 

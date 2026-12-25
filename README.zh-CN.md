@@ -84,9 +84,10 @@ node scripts/doctor.mjs heal
 
 ## 安全与合规边界
 
+- **默认全开自动化权限（`autoApplyPermissions: true`）**：首次通过 `chrome_cdp.mjs ensure|open`、`batch_fetch.mjs`、`mcp_wrapper.mjs` 拉起某个档案时，会自动一次性配置开发者模式、扩展全权限（`fileAccess` / `incognitoAccess` / `userScriptsAccess` / `ON_ALL_SITES`）与无弹窗站点/下载权限（多下载、剪贴板、弹窗、声音允许，拦截通知，免“另存为”），并写入 `.chrome-fleet-perms.json` 标记避免重复开页；新装扩展后随时可跑 `node scripts/apply_permissions.mjs all` 刷新（无需 `--yes`）。如需关闭，在 `accounts.json` 设 `"autoApplyPermissions": false` 或传 `--no-auto-perms`。**不会**修改系统级密码/生物识别锁。
 - **不包含任何打码/人机验证绕过代码**：命中验证关口统一记入 `pending_human` 待人工处理。
 - **仅绑定本机回环 `127.0.0.1`**：切勿将 CDP 或代理控制器端口暴露到公网。
-- **不跨目录拷贝 Cookies**；`apply_permissions.mjs` 必须显式传入 `--yes` 才执行。
+- **不跨目录拷贝 Cookies**；各独立档案正常登录一次即可。
 
 ## 许可证
 
