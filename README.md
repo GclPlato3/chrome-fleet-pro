@@ -42,8 +42,16 @@ Looking for just the lightweight picker/CLI/MCP? Check out [chrome-fleet](https:
 | **云码 (jfbym.com) captcha lane + reCAPTCHA funnel (`--captcha-*`, `--recaptcha*`, bring your own token)** | — | ✅ |
 | **Standalone single-page solver CLI `solve.mjs`** | — | ✅ |
 | **Human-gate escalation (`pending_human` dead-letter JSONL + optional `--on-gate-webhook`)** | — | ✅ |
-| **Doctor v2: `proxyController` `domestic_safe` check + `heal` stale locks (`--kill-batch-orphans`)** | — | ✅ |
+| **Doctor v2: `proxyController` `domestic_safe` check + `heal` stale locks (`--kill-batch-orphans`, protects `accounts[]`)** | — | ✅ |
 | **Drop-in `templates/AGENTS_RULES.md` unattended autonomy playbook** | — | ✅ |
+
+### Which Repository Should I Pick? / 三个仓库怎么选？
+
+| Repository / 仓库 | Positioning / 定位 |
+| :--- | :--- |
+| [chrome-fleet](https://github.com/GclPlato3/chrome-fleet) | Lightweight Windows/macOS router, CDP CLI, lazy MCP, **opt-in** permissions (`--yes`) |
+| **chrome-fleet-pro** *(this repo)* | Full-power suite with default-on permissions, `batch_fetch.mjs`, Doctor v2 (`heal` safety guards), and latest additions |
+| [chrome-fleetv2](https://github.com/GclPlato3/chrome-fleetv2) | Earlier snapshot branched from before commit `558ef3d` (excludes the later solver/webhook additions) |
 
 ## Architecture / 全链路架构
 
@@ -131,10 +139,19 @@ node scripts/doctor.mjs heal --kill-batch-orphans   # force-kill browser PIDs ma
 node scripts/doctor.mjs find-tab "github"
 ```
 
-### 4. Native Routers / 原生选号路由器
+### 4. Platform Setup &amp; Compatibility / 三平台支持与安装
+
+| Feature / 功能 | Windows | macOS | Linux |
+| :--- | :---: | :---: | :---: |
+| CDP CLI (`chrome_cdp.mjs`), `batch_fetch.mjs`, `mcp_wrapper.mjs` | ✅ | ✅ | ✅ |
+| `doctor.mjs` (`status`, `find-tab`, `heal`, `domestic_safe`) | ✅ (`CIM` / `taskkill`) | ✅ (`ps` / `SIGTERM`→`SIGKILL`) | ✅ (`ps` incl. `/opt/google/chrome/chrome`, `SIGTERM`→`SIGKILL`) |
+| Auto binary discovery (`chromeBinary` overrides all) | `Program Files` / `LocalAppData` | `/Applications/Google Chrome.app` | `/opt/google/chrome/chrome`, `/usr/bin/google-chrome*`, `chromium*`, `PATH` |
+| Default isolated profile root (`profileDir: null`) | `%LOCALAPPDATA%\ChromeFleet\<key>` | `~/Library/Application Support/ChromeFleet/<key>` | `$XDG_DATA_HOME/chrome-fleet/<key>` (fallback `~/.local/share/chrome-fleet/<key>`) |
+| Native picker &amp; active-window router | `windows/build-router.ps1` (`csc.exe`) | `macos/install-macos-app.sh` (`.app`) | CLI-first (`chrome_cdp.mjs ensure <key>`) |
 
 - **Windows**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\build-router.ps1` (prebuilt artifact also available on [GitHub Actions](https://github.com/GclPlato3/chrome-fleet-pro/actions))
 - **macOS**: `chmod +x macos/install-macos-app.sh macos/chrome-router.py && ./macos/install-macos-app.sh`
+- **Linux**: install Google Chrome or Chromium normally (no build step required). `mcp_wrapper.mjs` automatically checks `nvm` (`../lib/node_modules`), `~/.npm-global/lib/node_modules`, `/usr/local/lib/node_modules`, and `/usr/lib/node_modules` before falling back to `npx`. In rootless/container environments where Chrome sandboxing requires it, add `"extraArgs": ["--no-sandbox"]` to that account in `accounts.json`.
 
 ### 5. MCP Integration / MCP 懒启动
 
@@ -156,6 +173,8 @@ node scripts/doctor.mjs find-tab "github"
 ## Security &amp; Ethics / 安全与合规边界
 
 - **Default-on full automation permissions / 默认全开自动化权限**: In `chrome-fleet-pro`, `autoApplyPermissions` defaults to `true`. On each profile's first launch via `chrome_cdp.mjs ensure|open`, `batch_fetch.mjs`, or `mcp_wrapper.mjs` (or anytime via `node scripts/apply_permissions.mjs all`), it automatically enables Developer Mode, extension access flags (`fileAccess`, `incognitoAccess`, `userScriptsAccess`, `ON_ALL_SITES`), allows multiple downloads / clipboard / popups / sound, blocks notification prompts, and disables download "Save As" dialogs — writing a `.chrome-fleet-perms.json` stamp so it runs only once per profile. Set `"autoApplyPermissions": false` in `accounts.json` or pass `--no-auto-perms` to disable. It **never** touches OS password/biometric locks.
+- **Safe orphan cleanup (`doctor.mjs heal --kill-batch-orphans`)**: Processes matching any configured `config.accounts[].profileDir` or `--remote-debugging-port=<account.port>` are **always protected** and skipped (`skipped_protected_pids`). `doctor.orphanMatch` entries shorter than 6 characters or matching generic browser terms (`chrome`, `chromium`, `firefox`, `worker`, `node`, etc.) are automatically rejected (`rejected_orphan_match`). On macOS/Linux, cleanup sends `SIGTERM` first before falling back to `SIGKILL`.
+- **Token &amp; transport advisory**: Never commit tokens into `accounts.json` — prefer the `YUNMA_TOKEN` environment variable or `~/.config/chrome-fleet/yunma.json` outside any Git repository. Note that the default `api.jfbym.com` endpoints in `lib/yunma.mjs` currently use unencrypted `http://`; if your provider supports TLS, override `solver.yunma.apiUrl` with an `https://` endpoint.
 - **Default-on solver lane (bring your own token)**: Cloudflare 5s-shield / Turnstile help is enabled by default (`--no-cf-bypass` to opt out, never needs a token). 云码 captcha / reCAPTCHA funnel lanes call `api.jfbym.com` with **your own token** (flag, env `YUNMA_TOKEN`, or local config outside the repo). Nothing personal is embedded in the repository; empty of a token, the lane silently degrades to `pending_human` escalation.
 - **Loopback only (`127.0.0.1`)**: Never expose CDP ports or proxy controller endpoints to untrusted networks.
 - **No cookie copying** across profile directories; sign in once per isolated profile.
